@@ -1,4 +1,4 @@
-FROM pilcothink/vllm_spark:0.35.0-ds41-1214-f1-top2-multi
+FROM pilcothink/vllm_spark:0.35.0-ds41-1214-v2.2
 
 COPY spark_ds41_kv_slab /tmp/kvtier-build/spark_ds41_kv_slab
 COPY patch_spark_ds41.py test_gate1_kv_slab.py /tmp/kvtier-build/

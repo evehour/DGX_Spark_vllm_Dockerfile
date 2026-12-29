@@ -122,7 +122,7 @@ class SparkNvmeSlabManager(OffloadingManager):
         slab_total_bytes: int,
         slot_stride: int,
         codec_name: str,
-        max_inflight_store_frames: int = 512,
+        max_inflight_store_frames: int = 4096,
     ):
         assert num_frames > 0
         self.medium = Medium.STORAGE
@@ -147,6 +147,15 @@ class SparkNvmeSlabManager(OffloadingManager):
         self.stores_committed: int = 0
         self.evictions: int = 0
         self.backpressure_skips: int = 0
+
+    def has_key(self, key: OffloadKey, *, touch_lru: bool = False) -> bool:
+        """Return True if `key` is already stored or in-flight in the slab."""
+        meta = self._entries.get(key)
+        if meta is None:
+            return False
+        if touch_lru:
+            self._entries.move_to_end(key)
+        return True
 
     def _alloc_frame(self) -> tuple[int, int, OffloadKey | None] | None:
         if self._free_recycled_frames:
@@ -351,6 +360,15 @@ class _InflightJob:
     job_id: int
     futures: list[Future[int]]
     start_time: float
+    inline_runner: Any = None
+    inline_result: int | None = None
+    inline_error: BaseException | None = None
+
+    @property
+    def is_done(self) -> bool:
+        if self.inline_result is not None or self.inline_error is not None:
+            return True
+        return all(f.done() for f in self.futures)
 
 
 class SparkNvmeSlabWorker(OffloadingWorker):
@@ -591,7 +609,15 @@ class SparkNvmeSlabWorker(OffloadingWorker):
         fut = self._write_pool.submit(
             self._run_store_slice, ready_event, ptrs, sizes, fids, gens, rcls, keys
         )
-        self._jobs[job_id] = _InflightJob(job_id, [fut], t0)
+        self._jobs[job_id] = _InflightJob(
+            job_id=job_id,
+            futures=[fut],
+            start_time=t0,
+            inline_runner=(
+                self._run_store_slice,
+                (ready_event, ptrs, sizes, fids, gens, rcls, keys),
+            ),
+        )
         return True
 
     @override
@@ -646,15 +672,27 @@ class SparkNvmeSlabWorker(OffloadingWorker):
         results: list[TransferResult] = []
         done_ids: list[int] = []
         for job_id, job in self._jobs.items():
-            if all(f.done() for f in job.futures):
+            if job.is_done:
                 success = True
                 total_bytes = 0
-                for f in job.futures:
-                    try:
-                        total_bytes += int(f.result())
-                    except Exception:
-                        logger.exception("SparkNvmeSlabWorker transfer failed for job %d", job_id)
-                        success = False
+                if job.inline_error is not None:
+                    logger.error(
+                        "SparkNvmeSlabWorker inline transfer failed for job %d: %s",
+                        job_id,
+                        job.inline_error,
+                    )
+                    success = False
+                elif job.inline_result is not None:
+                    total_bytes = int(job.inline_result)
+                else:
+                    for f in job.futures:
+                        try:
+                            total_bytes += int(f.result())
+                        except Exception:
+                            logger.exception(
+                                "SparkNvmeSlabWorker transfer failed for job %d", job_id
+                            )
+                            success = False
                 elapsed = time.perf_counter() - job.start_time
                 results.append(
                     TransferResult(
@@ -673,9 +711,31 @@ class SparkNvmeSlabWorker(OffloadingWorker):
     def wait(self, job_ids: set[int]) -> None:
         for jid in job_ids:
             job = self._jobs.get(jid)
-            if job is not None:
-                for f in job.futures:
-                    f.result()
+            if job is None:
+                continue
+            if job.inline_error is not None:
+                raise job.inline_error
+            if job.inline_result is not None:
+                continue
+            # Priority flush bypass: if an urgent preemption-flushed store job is
+            # still queued behind a large background bundle write on `_write_pool`,
+            # cancel its queued Future and execute it immediately on this thread's
+            # dedicated CUDA stream using free slots from the 48-slot staging pool.
+            if (
+                job.inline_runner is not None
+                and len(job.futures) == 1
+                and job.futures[0].cancel()
+            ):
+                fn, args = job.inline_runner
+                job.inline_runner = None
+                try:
+                    job.inline_result = int(fn(*args))
+                except BaseException as exc:
+                    job.inline_error = exc
+                    raise
+                continue
+            for f in job.futures:
+                f.result()
 
     def slab_info(self) -> dict[str, Any]:
         return _slab_io.slab_info(self._slab)
@@ -740,17 +800,33 @@ class SparkNvmeSlabOffloadingSpec(OffloadingSpec):
       - `staging_slots` (int, default 48): 4KiB-aligned pinned staging slots (<= 64).
       - `read_threads` (int, default 4): Parallel O_DIRECT pread threads.
       - `write_threads` (int, default 1): Throttled O_DIRECT pwrite threads.
-      - `max_inflight_store_frames` (int, default 512): Backpressure cap on queued writes.
-      - `offload_prompt_only` (bool, default False): Offload both prompt and committed decode blocks.
+      - `max_inflight_store_frames` (int, default 4096): Backpressure cap on queued writes.
+      - `store_mode` (str, default `"on_evict"`): `"on_evict"` (lazy GPU-eviction spill
+        for minimal SSD TBW wear) or `"on_compute"` (eager compute-time offload).
+      - `min_offload_tokens` (int, default 4096): Skip requests shorter than this threshold.
+      - `offload_prompt_only` (bool, default True): Skip transient generated decode tail blocks.
+      - `min_observations` (int, default 1): Optional 2nd-touch ghost filter (`>= 2`).
       - `require_o_direct` (bool, default True): Fail closed if O_DIRECT is unsupported.
     """
 
     def __init__(self, config: OffloadingConfig):
         super().__init__(config)
-        # Default offload_prompt_only to False unless explicitly overridden so multi-turn
-        # generated assistant spans (>256 tokens) are also preserved across evictions.
+        self.store_mode = str(self.extra_config.get("store_mode", "on_evict")).lower()
+        if self.store_mode not in ("on_evict", "on_compute"):
+            raise ValueError(
+                f"store_mode must be 'on_evict' or 'on_compute', got {self.store_mode!r}"
+            )
+        self.min_offload_tokens = max(
+            0, int(self.extra_config.get("min_offload_tokens", 4096))
+        )
+        self.min_observations = max(
+            1, int(self.extra_config.get("min_observations", 1))
+        )
+        # Default offload_prompt_only to True to avoid writing transient decode tail
+        # blocks; multi-turn assistant history re-sent in subsequent turns is still
+        # cached and offloaded as part of the prompt.
         self.offload_prompt_only = bool(
-            self.extra_config.get("offload_prompt_only", False)
+            self.extra_config.get("offload_prompt_only", True)
         )
         if self.blocks_per_chunk != 1:
             raise ValueError(
@@ -788,7 +864,7 @@ class SparkNvmeSlabOffloadingSpec(OffloadingSpec):
         self.read_threads = int(self.extra_config.get("read_threads", 4))
         self.write_threads = int(self.extra_config.get("write_threads", 1))
         self.max_inflight_store_frames = int(
-            self.extra_config.get("max_inflight_store_frames", 512)
+            self.extra_config.get("max_inflight_store_frames", 4096)
         )
         self.require_o_direct = bool(self.extra_config.get("require_o_direct", True))
 
@@ -799,12 +875,17 @@ class SparkNvmeSlabOffloadingSpec(OffloadingSpec):
     def get_manager(self) -> OffloadingManager:
         if self._manager is None:
             logger.info(
-                "SparkNvmeSlabManager: frames=%d slot_stride=%d raw_page=%d slab=%.2fGiB codec=%s",
+                "SparkNvmeSlabManager: frames=%d slot_stride=%d raw_page=%d slab=%.2fGiB "
+                "codec=%s store_mode=%s min_offload_tokens=%d prompt_only=%s min_obs=%d",
                 self.num_frames,
                 self.slot_stride,
                 self.raw_page_bytes,
                 self.slab_total_bytes / (1 << 30),
                 self.codec_name,
+                self.store_mode,
+                self.min_offload_tokens,
+                self.offload_prompt_only,
+                self.min_observations,
             )
             self._manager = SparkNvmeSlabManager(
                 num_frames=self.num_frames,
@@ -814,6 +895,33 @@ class SparkNvmeSlabOffloadingSpec(OffloadingSpec):
                 max_inflight_store_frames=self.max_inflight_store_frames,
             )
         return self._manager
+
+    def create_store_handler(
+        self,
+        scheduler: Any,
+        sched_config: Any,
+        events_tracker: Any,
+    ) -> Any:
+        from .evict_store import FilteredOnComputeStoreHandler, OnEvictStoreHandler
+
+        mgr = self.get_manager()
+        assert isinstance(mgr, SparkNvmeSlabManager)
+        if self.store_mode == "on_evict":
+            return OnEvictStoreHandler(
+                scheduler=scheduler,
+                manager=mgr,
+                config=sched_config,
+                events_tracker=events_tracker,
+                min_offload_tokens=self.min_offload_tokens,
+                min_observations=self.min_observations,
+            )
+        return FilteredOnComputeStoreHandler(
+            manager=mgr,
+            config=sched_config,
+            events_tracker=events_tracker,
+            min_offload_tokens=self.min_offload_tokens,
+            min_observations=self.min_observations,
+        )
 
     @override
     def get_worker(self, kv_caches: CanonicalKVCaches) -> OffloadingWorker:

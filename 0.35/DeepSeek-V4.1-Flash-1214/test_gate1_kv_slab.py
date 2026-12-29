@@ -627,6 +627,500 @@ def test_5_vllm_offloading_connector_and_sink_patch(
     print("  -> PASS")
 
 
+def test_6_on_evict_store_handler_zero_unnecessary_writes(
+    test_dir: Path, model_cfg_path: Path, device: torch.device
+) -> None:
+    print("[Gate 1.6] Write-Endurance OnEvictStoreHandler (0 GPU-resident writes, bit-exact eviction spill & 0 re-writes)...")
+    from spark_ds41.model import ced
+    from spark_ds41.model.ced_cache import CEDWindowManager
+    from spark_ds41.model.compressor import CompressorRingManager
+    from spark_ds41_kv_slab import OnEvictStoreHandler
+    from vllm.distributed.kv_transfer.kv_connector.v1 import KVConnectorRole
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
+        OffloadingWorkerMetadata,
+    )
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
+        OffloadingConnector,
+    )
+    from vllm.v1.core.kv_cache_planning import (
+        get_kv_cache_config_from_groups,
+        get_kv_cache_groups,
+    )
+    from vllm.v1.core.sched.output import (
+        CachedRequestData,
+        NewRequestData,
+        SchedulerOutput,
+    )
+    from vllm.v1.core.single_type_kv_cache_manager import (
+        FullAttentionManager,
+        SlidingWindowManager,
+    )
+    from vllm.v1.kv_cache_interface import (
+        AttentionSpec,
+        KVCacheLayout,
+        MLAAttentionSpec,
+    )
+    from vllm.sampling_params import SamplingParams
+    from vllm.v1.outputs import KVConnectorOutput
+    from vllm.v1.request import Request, RequestStatus
+
+    raw = json.loads(model_cfg_path.read_text(encoding="utf-8"))
+    hf = SimpleNamespace(**raw["text_config"])
+    boundary = ced.ced_decoder_start(hf)
+    layer_configs = {}
+    for lid in range(hf.num_hidden_layers + hf.num_nextn_predict_layers):
+        is_draft = lid >= hf.num_hidden_layers
+        ratio = hf.compress_ratios[lid] if lid < len(hf.compress_ratios) else 0
+        is_kv_src = (not is_draft) and (lid in hf.kv_source_layer_ids)
+        swa_spec = MLAAttentionSpec(
+            block_size=128,
+            num_kv_heads=1,
+            max_tp_shards=1,
+            head_size=512,
+            state_content_bytes=528,
+            dtype=torch.uint8,
+            tokens_per_state=1,
+            cache_dtype_str="dsv41",
+            alignment=None,
+            uses_only_written_slots=True,
+        )
+        bounded = is_draft or (boundary is not None and lid >= boundary)
+        if not bounded:
+            layer_configs[f"layers.{lid}.swa_cache"] = SlidingWindowManager.layer_config(
+                swa_spec, sliding_window=128
+            )
+        else:
+            layer_configs[f"layers.{lid}.swa_cache"] = CEDWindowManager.layer_config(
+                swa_spec,
+                sliding_window=128,
+                extra_retained_tokens=int(is_draft),
+                bounded_replay=True,
+                replay_tokens=128,
+            )
+        if is_kv_src:
+            main_spec = MLAAttentionSpec(
+                block_size=256,
+                num_kv_heads=1,
+                max_tp_shards=1,
+                head_size=512,
+                state_content_bytes=288,
+                dtype=torch.uint8,
+                tokens_per_state=ratio,
+                cache_dtype_str="dsv41",
+                alignment=None,
+                uses_only_written_slots=True,
+            )
+            layer_configs[f"layers.{lid}.attn"] = FullAttentionManager.layer_config(main_spec)
+            idx_spec = MLAAttentionSpec(
+                block_size=256,
+                num_kv_heads=1,
+                max_tp_shards=1,
+                head_size=68,
+                state_content_bytes=68,
+                dtype=torch.uint8,
+                tokens_per_state=ratio,
+                cache_dtype_str="dsv41",
+                alignment=None,
+                uses_only_written_slots=True,
+            )
+            layer_configs[f"layers.{lid}.indexer.k_cache"] = FullAttentionManager.layer_config(
+                idx_spec
+            )
+            if ratio == 2:
+                st_spec = AttentionSpec(
+                    block_size=8,
+                    num_kv_heads=1,
+                    max_tp_shards=1,
+                    head_size=1024,
+                    head_size_v=0,
+                    dtype=torch.float32,
+                    dcp_sharded=False,
+                    uses_only_written_slots=True,
+                )
+                layer_configs[f"layers.{lid}.compressor.state"] = CompressorRingManager.layer_config(
+                    st_spec
+                )
+
+    slab_dir = test_dir / "on_evict_e2e"
+    slab_dir.mkdir(parents=True, exist_ok=True)
+    vllm_cfg = SimpleNamespace(
+        num_hash_lookahead_tokens=0,
+        scheduler_config=SimpleNamespace(
+            disable_hybrid_kv_cache_manager=False, max_num_seqs=4, max_num_batched_tokens=4096
+        ),
+        attention_config=SimpleNamespace(hisparse_config=None),
+        parallel_config=SimpleNamespace(
+            decode_context_parallel_size=1,
+            prefill_context_parallel_size=1,
+            pipeline_parallel_size=1,
+            tensor_parallel_size=1,
+            world_size=1,
+            local_world_size=1,
+            nnodes_within_dp=1,
+            distributed_executor_backend="uni",
+            rank=0,
+            data_parallel_size=1,
+            data_parallel_index=0,
+            data_parallel_rank=0,
+            data_parallel_rank_local=0,
+            cp_kv_cache_interleave_size=1,
+        ),
+        model_config=SimpleNamespace(
+            use_mla=True,
+            dtype=torch.bfloat16,
+            model="deepseek-v4.1-flash",
+            max_model_len=1048576,
+            get_total_num_kv_heads=lambda: 1,
+        ),
+        cache_config=SimpleNamespace(
+            get_resolved_kv_cache_layout=lambda: KVCacheLayout.BLHNC,
+            kv_cache_layout="BLHNC",
+            prefix_cache_retention_interval=8192,
+            enable_prefix_caching=True,
+            cache_dtype="auto",
+            prefix_caching_hash_algo="sha256",
+            prefix_match_unit=None,
+            block_size=256,
+        ),
+        speculative_config=SimpleNamespace(num_speculative_tokens=4),
+        kv_events_config=SimpleNamespace(enable_kv_cache_events=False),
+        kv_transfer_config=SimpleNamespace(
+            engine_id="gate1_evict",
+            kv_connector="OffloadingConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={
+                "spec_name": "SparkNvmeSlabOffloadingSpec",
+                "spec_module_path": "spark_ds41_kv_slab",
+                "root_dir": str(slab_dir),
+                "slab_bytes": 64 * 229_376,
+                "staging_slots": 16,
+                "store_mode": "on_evict",
+                "min_offload_tokens": 512,
+                "offload_prompt_only": True,
+            },
+        ),
+    )
+
+    num_total_blocks = 48
+    groups = get_kv_cache_groups(vllm_cfg, layer_configs)
+    kv_cfg = get_kv_cache_config_from_groups(vllm_cfg, groups, num_blocks=num_total_blocks)
+    num_all_groups = len(kv_cfg.kv_cache_groups)
+
+    sched_conn = OffloadingConnector(vllm_cfg, KVConnectorRole.SCHEDULER, kv_cfg)
+    worker_conn = OffloadingConnector(vllm_cfg, KVConnectorRole.WORKER, kv_cfg)
+    try:
+        handlers = list(sched_conn.scheduler._store_handlers.values())
+        assert len(handlers) == 1 and isinstance(handlers[0], OnEvictStoreHandler)
+        handler: OnEvictStoreHandler = handlers[0]
+
+        backing = torch.randint(
+            1, 255, (kv_cfg.kv_cache_tensors[0].size,), dtype=torch.uint8, device=device
+        )
+        backing[:RAW_PAGE_BYTES].zero_()  # block 0 is null block
+        kv_views = {}
+        for t in kv_cfg.kv_cache_tensors:
+            for idx, lname in enumerate(t.layers):
+                spec = layer_configs[lname].spec
+                off = t.offset + idx * spec.page_size_bytes
+                kv_views[lname] = torch.as_strided(
+                    backing,
+                    (num_total_blocks, spec.page_size_bytes),
+                    (t.block_stride, 1),
+                    storage_offset=off,
+                )
+        worker_conn.register_kv_caches(kv_views)
+        assert worker_conn.connector_worker is not None
+        slab_worker: SparkNvmeSlabWorker = worker_conn.connector_worker.worker  # type: ignore[assignment]
+
+        def _mk_req(
+            req_id: str,
+            prompt_tokens: int,
+            hash_prefix: str,
+            *,
+            tail_tokens: int = 0,
+            tail_prefix: str = "",
+        ) -> Request:
+            # tokens_per_hash = 128 (GCD of 128 SWA and 256 MLA)
+            base_tokens = prompt_tokens - tail_tokens
+            hashes = [
+                f"{hash_prefix}_{h:04d}".encode().ljust(32, b"z")
+                for h in range(base_tokens // 128)
+            ] + [
+                f"{tail_prefix}_{h:04d}".encode().ljust(32, b"z")
+                for h in range(tail_tokens // 128)
+            ]
+            return Request(
+                request_id=req_id,
+                prompt_token_ids=[1] * prompt_tokens,
+                sampling_params=SamplingParams(max_tokens=16),
+                pooling_params=None,
+                block_hashes=hashes,
+            )
+
+        def _mk_blocks_obj(group_bids: tuple[list[int], ...]):
+            return SimpleNamespace(
+                blocks=tuple(
+                    [
+                        SimpleNamespace(
+                            block_id=bid,
+                            is_null=(bid == 0),
+                            block_hash=None,
+                        )
+                        for bid in bids
+                    ]
+                    for bids in group_bids
+                )
+            )
+
+        def _mk_new_req_data(req_id: str, group_bids: tuple[list[int], ...]) -> NewRequestData:
+            obj = object.__new__(NewRequestData)
+            obj.req_id = req_id
+            obj.block_ids = group_bids
+            return obj
+
+        def _empty_sched_out() -> SchedulerOutput:
+            so = SchedulerOutput.make_empty()
+            so.prefill_segment_final = True
+            return so
+
+        # 1) Short request (256 tokens < min_offload_tokens=512): must NEVER write even on eviction!
+        req_short = _mk_req("short_256", 256, "short")
+        short_bids = tuple(
+            ([0, 1] if g < 7 else ([2] if g == 7 else []))
+            for g in range(num_all_groups)
+        )
+        sched_conn.on_new_request(req_short)
+        sched_conn.scheduler.get_num_new_matched_tokens(req_short, 0)
+        sched_conn.update_state_after_alloc(req_short, _mk_blocks_obj(short_bids), 0)
+        so1 = _empty_sched_out()
+        so1.scheduled_new_reqs = [_mk_new_req_data("short_256", short_bids)]
+        so1.num_scheduled_tokens = {"short_256": 256}
+        so1.total_num_scheduled_tokens = 256
+        meta1 = sched_conn.build_connector_meta(so1)
+        assert not meta1.store_jobs
+        req_short.num_computed_tokens = 256
+        req_short.status = RequestStatus.FINISHED_STOPPED
+        sched_conn.request_finished(req_short, [1, 2])
+        so1_fin = _empty_sched_out()
+        so1_fin.finished_req_ids = {"short_256"}
+        meta1_fin = sched_conn.build_connector_meta(so1_fin)
+        assert not meta1_fin.store_jobs
+        assert slab_worker.slab_info()["writes_ok"] == 0
+
+        # 2) Long request (512 tokens >= 512):
+        #    Group 0..6: 4 blocks (128 tok/blk), last block (idx 3) is reachable SWA tail -> bids 3..9
+        #    Group 7:    2 blocks (256 tok/blk) -> bids 10, 11
+        req_long = _mk_req("long_512", 512, "shared_long")
+        long_bids = tuple(
+            ([0, 0, 0, 3 + g] if g < 7 else ([10, 11] if g == 7 else []))
+            for g in range(num_all_groups)
+        )
+        expected_saved = {
+            bid: backing[bid * RAW_PAGE_BYTES : (bid + 1) * RAW_PAGE_BYTES].clone()
+            for bid in range(3, 12)
+        }
+
+        sched_conn.on_new_request(req_long)
+        sched_conn.scheduler.get_num_new_matched_tokens(req_long, 0)
+        sched_conn.update_state_after_alloc(req_long, _mk_blocks_obj(long_bids), 0)
+
+        # Simulate v2.2 non-final prefill segment first -> must record 0 shadow chunks!
+        so_seg0 = _empty_sched_out()
+        so_seg0.scheduled_new_reqs = [_mk_new_req_data("long_512", long_bids)]
+        so_seg0.num_scheduled_tokens = {"long_512": 512}
+        so_seg0.total_num_scheduled_tokens = 512
+        so_seg0.prefill_segment_final = False
+        meta_seg0 = sched_conn.build_connector_meta(so_seg0)
+        assert not meta_seg0.store_jobs
+        assert handler.shadow_chunks_recorded == 0
+
+        # Now final prefill segment -> records 9 shadow chunks (7 SWA tail + 2 FA), STILL 0 NVMe writes!
+        so_seg_final = _empty_sched_out()
+        cached_data = CachedRequestData.make_empty()
+        cached_data.req_ids = ["long_512"]
+        cached_data.new_block_ids = [None]
+        cached_data.num_computed_tokens = [0]
+        if hasattr(cached_data, "resumed_req_ids"):
+            cached_data.resumed_req_ids = set()
+        so_seg_final.scheduled_cached_reqs = cached_data
+        so_seg_final.num_scheduled_tokens = {"long_512": 512}
+        so_seg_final.total_num_scheduled_tokens = 512
+        so_seg_final.prefill_segment_final = True
+        meta_seg_final = sched_conn.build_connector_meta(so_seg_final)
+        assert not meta_seg_final.store_jobs
+        assert handler.shadow_chunks_recorded == 9
+        assert slab_worker.slab_info()["writes_ok"] == 0
+
+        # Finish req_long while blocks stay in GPU pool -> STILL 0 NVMe writes!
+        req_long.num_computed_tokens = 512
+        req_long.status = RequestStatus.FINISHED_STOPPED
+        sched_conn.request_finished(req_long, list(range(3, 12)))
+        so_long_fin = _empty_sched_out()
+        so_long_fin.finished_req_ids = {"long_512"}
+        meta_long_fin = sched_conn.build_connector_meta(so_long_fin)
+        assert not meta_long_fin.store_jobs
+        assert slab_worker.slab_info()["writes_ok"] == 0
+
+        # 3) GPU prefix-cache hit on req_long (512 hit + 256 branch-B new = 768, reusing bids 3..11):
+        #    Must NOT falsely trigger eviction spill when SWA bids 3..9 appear in new_req!
+        req_hit = _mk_req(
+            "gpu_hit_768", 768, "shared_long", tail_tokens=256, tail_prefix="branch_b"
+        )
+        req_hit.num_computed_tokens = 512
+        hit_bids = tuple(
+            ([0, 0, 0, 3 + g, 0, 20 + g] if g < 7 else ([10, 11, 27] if g == 7 else []))
+            for g in range(num_all_groups)
+        )
+        sched_conn.on_new_request(req_hit)
+        sched_conn.scheduler.get_num_new_matched_tokens(req_hit, 512)
+        sched_conn.update_state_after_alloc(req_hit, _mk_blocks_obj(hit_bids), 0)
+        so_hit = _empty_sched_out()
+        so_hit.scheduled_new_reqs = [_mk_new_req_data("gpu_hit_768", hit_bids)]
+        so_hit.num_scheduled_tokens = {"gpu_hit_768": 256}
+        so_hit.total_num_scheduled_tokens = 256
+        meta_hit = sched_conn.build_connector_meta(so_hit)
+        assert not meta_hit.store_jobs, "GPU SWA prefix-cache hit falsely triggered NVMe spill!"
+        assert slab_worker.slab_info()["writes_ok"] == 0
+        # Abort/finish req_hit cleanly without evicting bids 3..11
+        req_hit.num_computed_tokens = 768
+        req_hit.status = RequestStatus.FINISHED_STOPPED
+        sched_conn.request_finished(req_hit, [])
+        so_hit_fin = _empty_sched_out()
+        so_hit_fin.finished_req_ids = {"gpu_hit_768"}
+        sched_conn.build_connector_meta(so_hit_fin)
+
+        # 4) True GPU eviction! Unrelated request re-allocates ONLY block 10 (Group 7 chunk 0 of long_512).
+        req_evictor = _mk_req("evictor_256", 256, "unrelated_evictor")
+        evictor_bids = tuple(
+            ([0, 30] if g == 0 else ([0, 0] if g < 7 else ([10] if g == 7 else [])))
+            for g in range(num_all_groups)
+        )
+        sched_conn.on_new_request(req_evictor)
+        sched_conn.scheduler.get_num_new_matched_tokens(req_evictor, 0)
+        sched_conn.update_state_after_alloc(req_evictor, _mk_blocks_obj(evictor_bids), 0)
+        so_evict = _empty_sched_out()
+        so_evict.scheduled_new_reqs = [_mk_new_req_data("evictor_256", evictor_bids)]
+        so_evict.num_scheduled_tokens = {"evictor_256": 256}
+        so_evict.total_num_scheduled_tokens = 256
+        meta_evict = sched_conn.build_connector_meta(so_evict)
+
+        # Expect urgent flushed job (for block 10) + background job (for remaining blocks of bundle)!
+        assert len(meta_evict.store_jobs) >= 2
+        assert len(meta_evict.jobs_to_flush) == 1
+
+        # Execute worker pre_forward preemption flush on a simulated non-final segment
+        # (intentionally OMITTING wait_for_save() / clear_connector_metadata() just like
+        # model_runner.py:2912 on Segment 0!), THEN immediately overwrite block 10 with 0xFF!
+        worker_conn.handle_preemptions(meta_evict)
+        backing[10 * RAW_PAGE_BYTES : 11 * RAW_PAGE_BYTES].fill_(0xFF)
+        worker_conn.bind_connector_metadata(meta_evict)
+
+        # Next step (Segment 1) MUST rescue & submit the remaining background store_jobs from Segment 0!
+        so_drain = _empty_sched_out()
+        meta_drain = sched_conn.build_connector_meta(so_drain)
+        worker_conn.handle_preemptions(meta_drain)
+        worker_conn.bind_connector_metadata(meta_drain)
+        worker_conn.wait_for_save()
+        worker_conn.clear_connector_metadata()
+        for jid in list(slab_worker._jobs.keys()):
+            slab_worker.wait({jid})
+        worker_conn.get_finished(set())
+        w_meta = worker_conn.build_connector_worker_meta()
+        assert isinstance(w_meta, OffloadingWorkerMetadata) and w_meta.completed_jobs
+        sched_conn.update_connector_output(KVConnectorOutput(kv_connector_worker_meta=w_meta))
+
+        writes_after_first_spill = slab_worker.slab_info()["writes_ok"]
+        assert writes_after_first_spill >= 9, f"Expected >=9 frames spilled, got {writes_after_first_spill}"
+
+        # Wipe target destination blocks 31..39 and restore `long_512` 100% from O_DIRECT NVMe Slab!
+        for dst_b in range(31, 40):
+            backing[dst_b * RAW_PAGE_BYTES : (dst_b + 1) * RAW_PAGE_BYTES].zero_()
+
+        req_restore = _mk_req(
+            "restore_768", 768, "shared_long", tail_tokens=256, tail_prefix="turn2_query"
+        )
+        sched_conn.on_new_request(req_restore)
+        ext_tokens, async_load = sched_conn.scheduler.get_num_new_matched_tokens(req_restore, 0)
+        assert ext_tokens == 512 and async_load is True, f"Expected 512 external tokens, got {ext_tokens}"
+
+        restore_bids = tuple(
+            ([0, 0, 0, 31 + g, 0, 42] if g < 7 else ([38, 39, 43] if g == 7 else []))
+            for g in range(num_all_groups)
+        )
+        sched_conn.update_state_after_alloc(req_restore, _mk_blocks_obj(restore_bids), 512)
+        so_load = _empty_sched_out()
+        meta_load = sched_conn.build_connector_meta(so_load)
+        assert len(meta_load.load_jobs) == 1
+        worker_conn.handle_preemptions(meta_load)
+        worker_conn.bind_connector_metadata(meta_load)
+        worker_conn.start_load_kv(None)  # type: ignore[arg-type]
+        for jid in list(slab_worker._jobs.keys()):
+            slab_worker.wait({jid})
+        _, fin_recving = worker_conn.get_finished(set())
+        assert "restore_768" in fin_recving
+        w_meta_load = worker_conn.build_connector_worker_meta()
+        sched_conn.update_connector_output(KVConnectorOutput(kv_connector_worker_meta=w_meta_load))
+
+        # Verify bit-exact restoration of ALL 7 SWA tail blocks + BOTH FullAttention blocks (including block 10!)
+        for g in range(7):
+            assert torch.equal(
+                backing[(31 + g) * RAW_PAGE_BYTES : (32 + g) * RAW_PAGE_BYTES],
+                expected_saved[3 + g],
+            ), f"SWA group {g} restoration mismatch!"
+        assert torch.equal(
+            backing[38 * RAW_PAGE_BYTES : 39 * RAW_PAGE_BYTES],
+            expected_saved[10],
+        ), "Urgent-flushed evicted block 10 restoration mismatch!"
+        assert torch.equal(
+            backing[39 * RAW_PAGE_BYTES : 40 * RAW_PAGE_BYTES],
+            expected_saved[11],
+        ), "Background-spilled block 11 restoration mismatch!"
+
+        # 5) Clean re-eviction of already-stored blocks 38, 39 (without new unstored blocks) -> ZERO duplicate NVMe writes!
+        req_restore_exact = _mk_req("restore_exact_512", 512, "shared_long")
+        sched_conn.on_new_request(req_restore_exact)
+        sched_conn.scheduler.get_num_new_matched_tokens(req_restore_exact, 512)
+        exact_bids = tuple(
+            ([0, 0, 0, 31 + g] if g < 7 else ([38, 39] if g == 7 else []))
+            for g in range(num_all_groups)
+        )
+        sched_conn.update_state_after_alloc(req_restore_exact, _mk_blocks_obj(exact_bids), 0)
+        so_re = _empty_sched_out()
+        so_re.scheduled_new_reqs = [_mk_new_req_data("restore_exact_512", exact_bids)]
+        so_re.num_scheduled_tokens = {"restore_exact_512": 512}
+        so_re.total_num_scheduled_tokens = 512
+        sched_conn.build_connector_meta(so_re)
+        req_restore_exact.num_computed_tokens = 512
+        req_restore_exact.status = RequestStatus.FINISHED_STOPPED
+        sched_conn.request_finished(req_restore_exact, list(range(31, 40)))
+        so_rest_fin = _empty_sched_out()
+        so_rest_fin.finished_req_ids = {"restore_exact_512"}
+        sched_conn.build_connector_meta(so_rest_fin)
+
+        req_evictor2 = _mk_req("evictor2_256", 256, "unrelated_evictor_2")
+        evictor2_bids = tuple(
+            ([0, 41] if g == 0 else ([0, 0] if g < 7 else ([38] if g == 7 else [])))
+            for g in range(num_all_groups)
+        )
+        sched_conn.on_new_request(req_evictor2)
+        sched_conn.scheduler.get_num_new_matched_tokens(req_evictor2, 0)
+        sched_conn.update_state_after_alloc(req_evictor2, _mk_blocks_obj(evictor2_bids), 0)
+        so_evict2 = _empty_sched_out()
+        so_evict2.scheduled_new_reqs = [_mk_new_req_data("evictor2_256", evictor2_bids)]
+        so_evict2.num_scheduled_tokens = {"evictor2_256": 256}
+        so_evict2.total_num_scheduled_tokens = 256
+        meta_evict2 = sched_conn.build_connector_meta(so_evict2)
+        assert not meta_evict2.store_jobs
+        assert slab_worker.slab_info()["writes_ok"] == writes_after_first_spill
+    finally:
+        sched_conn.shutdown()
+        worker_conn.shutdown()
+        for f in slab_dir.glob("*.slab"):
+            f.unlink(missing_ok=True)
+        slab_dir.rmdir()
+    print("  -> PASS")
+
+
 def main() -> None:
     test_dir = Path(os.environ.get("KV_SLAB_TEST_DIR", "/kv_slab"))
     model_cfg = Path(os.environ.get("MODEL_CFG_PATH", "/model/config.json"))
@@ -638,7 +1132,8 @@ def main() -> None:
     test_3_custom_vtable_codec(test_dir, device)
     test_4_concurrency_lru_backpressure_and_pagecache(test_dir, device)
     test_5_vllm_offloading_connector_and_sink_patch(test_dir, model_cfg, device)
-    print("\nALL GATE 1 TESTS PASSED (5/5)!")
+    test_6_on_evict_store_handler_zero_unnecessary_writes(test_dir, model_cfg, device)
+    print("\nALL GATE 1 TESTS PASSED (6/6)!")
 
 
 if __name__ == "__main__":

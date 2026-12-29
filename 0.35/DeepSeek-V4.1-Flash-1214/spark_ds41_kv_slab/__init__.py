@@ -8,6 +8,10 @@ from .codec import (
     register_kv_codec,
     resolve_kv_codec,
 )
+from .evict_store import (
+    FilteredOnComputeStoreHandler,
+    OnEvictStoreHandler,
+)
 from .spec import (
     FrameRef,
     SlabLoadStoreSpec,
@@ -20,8 +24,10 @@ from .spec import (
 
 __all__ = [
     "CodecKind",
+    "FilteredOnComputeStoreHandler",
     "FrameRef",
     "KvPageCodec",
+    "OnEvictStoreHandler",
     "RawPassThroughCodec",
     "SlabLoadStoreSpec",
     "SparkNvmeSlabManager",

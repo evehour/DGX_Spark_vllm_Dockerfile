@@ -1,8 +1,8 @@
 #!/bin/bash
 #
 # start_ds41_1m_kvtier.sh
-# Launch DeepSeek-V4.1-Flash-1214 (TP=2, DSpark K4, 1M Context, 8 Slots)
-# with O_DIRECT NVMe KV-Cache Slab on 2x NVIDIA DGX Spark (GB10).
+# Launch DeepSeek-V4.1-Flash-1214 (v2.2, TP=2, DSpark K4 + Copy Drafter, 1M Context, 8 Slots)
+# with Write-Endurance O_DIRECT NVMe KV-Cache Slab (`store_mode=on_evict`) on 2x NVIDIA DGX Spark (GB10).
 #
 set -euo pipefail
 
@@ -17,7 +17,7 @@ if [[ -z "${LAUNCHER_DIR:-}" ]]; then
   fi
 fi
 
-VLLM_IMAGE="${VLLM_IMAGE:-pilcothink/vllm_spark:0.35.0-ds41-1214-f1-top2-multi-kvtier}"
+VLLM_IMAGE="${VLLM_IMAGE:-pilcothink/vllm_spark:0.35.0-ds41-1214-v2.2-kvtier}"
 
 MODEL_DIR="${MODEL_DIR:-$HOME/models/DeepSeek-V4.1-Flash-1214}"
 HOST_AI_DIR="${HOST_AI_DIR:-$HOME/AI}"
@@ -33,6 +33,8 @@ API_PORT="${API_PORT:-8000}"
 MASTER_PORT="${MASTER_PORT:-29501}"
 
 # Production Profile: 1M context + 8 concurrent slots + 3.0 GiB GPU KV Pool + 32 GiB O_DIRECT NVMe Slab
+# Note: GLOBAL_EXPERT_SLOTS=10650 reserves ~4.9 GiB free UMA headroom on Head (APIServer + EngineCore + TP0)
+# so Head incurs zero Linux swap writes under sustained long-context multi-session serving.
 MAX_MODEL_LEN="${MAX_MODEL_LEN:-1048576}"
 MAX_NUM_SEQS="${MAX_NUM_SEQS:-8}"
 KV_CACHE_BYTES="${KV_CACHE_BYTES:-3221225472}"
@@ -40,14 +42,19 @@ GLOBAL_EXPERT_SLOTS="${GLOBAL_EXPERT_SLOTS:-10650}"
 CUDAGRAPH_CAPTURE_SIZES="${CUDAGRAPH_CAPTURE_SIZES:-[1,2,3,4,6,8,12,16,20,24,32,40]}"
 MAX_CUDAGRAPH_CAPTURE_SIZE="${MAX_CUDAGRAPH_CAPTURE_SIZE:-40}"
 LONG_PREFILL_THRESHOLD="${LONG_PREFILL_THRESHOLD:-3840}"
+PREFILL_SEGMENTS_ENABLED="${PREFILL_SEGMENTS_ENABLED:-true}"
 
-# NVMe KV-Tier parameters (set KV_SLAB_GIB=0 to disable NVMe offloading cleanly)
+# NVMe KV-Tier & SSD Write-Endurance parameters (set KV_SLAB_GIB=0 to disable NVMe offloading cleanly)
 KV_SLAB_GIB="${KV_SLAB_GIB:-32}"
 KV_SLAB_CODEC="${KV_SLAB_CODEC:-raw}"
 KV_SLAB_STAGING_SLOTS="${KV_SLAB_STAGING_SLOTS:-48}"
 KV_SLAB_READ_THREADS="${KV_SLAB_READ_THREADS:-4}"
 KV_SLAB_WRITE_THREADS="${KV_SLAB_WRITE_THREADS:-1}"
-KV_SLAB_MAX_INFLIGHT="${KV_SLAB_MAX_INFLIGHT:-512}"
+KV_SLAB_MAX_INFLIGHT="${KV_SLAB_MAX_INFLIGHT:-4096}"
+KV_SLAB_STORE_MODE="${KV_SLAB_STORE_MODE:-on_evict}"
+KV_SLAB_MIN_TOKENS="${KV_SLAB_MIN_TOKENS:-4096}"
+KV_SLAB_PROMPT_ONLY="${KV_SLAB_PROMPT_ONLY:-true}"
+KV_SLAB_MIN_OBSERVATIONS="${KV_SLAB_MIN_OBSERVATIONS:-1}"
 
 mkdir -p "$HF_CACHE_DIR" "$CACHE_DIR" "$KV_SLAB_DIR"
 rm -f "$KV_SLAB_DIR"/kv_slab_*.slab
@@ -56,24 +63,25 @@ ssh -o BatchMode=yes "$WORKER_NODE_IP" "mkdir -p '$HF_CACHE_DIR' '$CACHE_DIR' '$
 VLLM_HOST_IP=$(ip -4 -o addr show "$MN_IF_NAME" | awk 'NR==1 {split($4,a,"/"); print a[1]}')
 
 echo "=================================================================="
-echo " DeepSeek-V4.1-Flash-1214 TP2 + O_DIRECT NVMe KV-Tier Launcher"
+echo " DeepSeek-V4.1-Flash-1214 v2.2 TP2 + O_DIRECT NVMe KV-Tier Launcher"
 echo " Image         : $VLLM_IMAGE"
 echo " Launcher Dir  : $LAUNCHER_DIR"
 echo " Head / Worker : $VLLM_HOST_IP / $WORKER_NODE_IP ($NCCL_HCA)"
 echo " Max Context   : $MAX_MODEL_LEN tokens | Slots: $MAX_NUM_SEQS"
 echo " GPU KV Pool   : $KV_CACHE_BYTES bytes | MoE Global Slots: $GLOBAL_EXPERT_SLOTS"
 echo " NVMe KV Slab  : ${KV_SLAB_GIB} GiB/rank @ $KV_SLAB_DIR (codec=$KV_SLAB_CODEC)"
+echo " Write Policy  : mode=$KV_SLAB_STORE_MODE min_tokens=$KV_SLAB_MIN_TOKENS prompt_only=$KV_SLAB_PROMPT_ONLY min_obs=$KV_SLAB_MIN_OBSERVATIONS"
 echo "=================================================================="
 
 KV_TRANSFER_ARGS=()
 if awk "BEGIN {exit !($KV_SLAB_GIB > 0)}"; then
-  KV_TRANSFER_JSON=$(printf '{"kv_connector":"OffloadingConnector","kv_role":"kv_both","kv_connector_extra_config":{"spec_name":"SparkNvmeSlabOffloadingSpec","spec_module_path":"spark_ds41_kv_slab","root_dir":"/kv_slab","slab_gib":%s,"codec":"%s","staging_slots":%d,"read_threads":%d,"write_threads":%d,"max_inflight_store_frames":%d,"offload_prompt_only":false}}' \
-    "$KV_SLAB_GIB" "$KV_SLAB_CODEC" "$KV_SLAB_STAGING_SLOTS" "$KV_SLAB_READ_THREADS" "$KV_SLAB_WRITE_THREADS" "$KV_SLAB_MAX_INFLIGHT")
+  KV_TRANSFER_JSON=$(printf '{"kv_connector":"OffloadingConnector","kv_role":"kv_both","kv_connector_extra_config":{"spec_name":"SparkNvmeSlabOffloadingSpec","spec_module_path":"spark_ds41_kv_slab","root_dir":"/kv_slab","slab_gib":%s,"codec":"%s","staging_slots":%d,"read_threads":%d,"write_threads":%d,"max_inflight_store_frames":%d,"store_mode":"%s","min_offload_tokens":%d,"offload_prompt_only":%s,"min_observations":%d}}' \
+    "$KV_SLAB_GIB" "$KV_SLAB_CODEC" "$KV_SLAB_STAGING_SLOTS" "$KV_SLAB_READ_THREADS" "$KV_SLAB_WRITE_THREADS" "$KV_SLAB_MAX_INFLIGHT" "$KV_SLAB_STORE_MODE" "$KV_SLAB_MIN_TOKENS" "$KV_SLAB_PROMPT_ONLY" "$KV_SLAB_MIN_OBSERVATIONS")
   KV_TRANSFER_ARGS=(--kv-transfer-config "$KV_TRANSFER_JSON")
 fi
 
-ADDITIONAL_CFG_JSON=$(printf '{"ced":{"prefix_extend":false,"replay_window":128},"display_carveout_weights":true,"expert_offload":{"cache_dir":"/cache/ds41_expert_slots","global_pool":true,"global_slots":%d,"half_life":32,"hotlist":"multidomain","hotlist_mode":"pure","lookahead":true,"lookahead_cap":2,"lookahead_topk":6,"lru_window_frac":0.5,"prefill_protect_rows":24,"slots":240,"static_slots":0},"l2_prefetch":{"enabled":true,"ffn_mb":12,"grid":2,"next_mb":12,"wo_bands":"17-32=12","wo_mb":15},"sink":{"enabled":true}}' \
-  "$GLOBAL_EXPERT_SLOTS")
+ADDITIONAL_CFG_JSON=$(printf '{"ced":{"prefix_extend":false,"replay_window":128},"display_carveout_weights":true,"expert_offload":{"cache_dir":"/cache/ds41_expert_slots","global_pool":true,"global_slots":%d,"half_life":128,"hotlist":"multidomain","hotlist_mode":"pure","lookahead":true,"lookahead_cap":2,"lookahead_topk":4,"lru_window_frac":0.5,"prefill_protect_rows":24,"slots":240,"static_slots":0},"l2_prefetch":{"enabled":true,"ffn_mb":12,"grid":2,"next_mb":12,"wo_bands":"17-32=12","wo_mb":15},"sink":{"enabled":true},"scheduler":{"prefill_layer_segments":{"enabled":%s,"min_tokens":3840,"boundaries":[2,5,8,11,14,17,20],"max_interleave_steps":1}}}' \
+  "$GLOBAL_EXPERT_SLOTS" "$PREFILL_SEGMENTS_ENABLED")
 
 cd "$LAUNCHER_DIR"
 
@@ -132,5 +140,5 @@ exec bash run_cluster_dual.sh "$VLLM_IMAGE" "$VLLM_HOST_IP" \
     --reasoning-parser deepseek_v41 \
     --tool-call-parser deepseek_v41 \
     --enable-auto-tool-choice \
-    --speculative-config '{"method":"dspark","num_speculative_tokens":4,"draft_tensor_parallel_size":2,"attention_backend":"TILELANG","draft_sample_method":"greedy","rejection_sample_method":"block","enable_adaptive_verification":true}' \
+    --speculative-config '{"method":"dspark","num_speculative_tokens":4,"draft_tensor_parallel_size":2,"attention_backend":"TILELANG","draft_sample_method":"greedy","rejection_sample_method":"block","enable_adaptive_verification":true,"copy_drafts_initial_drafts":8,"copy_drafts_max_drafts":12}' \
     "${KV_TRANSFER_ARGS[@]}"
