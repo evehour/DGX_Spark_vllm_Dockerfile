@@ -19,7 +19,7 @@ This extension builds a lightweight overlay image (`pilcothink/vllm_spark:0.35.0
 ├── README_KV_NVME_TIER.md          # Documentation for v2.2 1M + 8 slots + Write-Endurance NVMe KV-Tier
 ├── Dockerfile.kvtier               # Overlay Dockerfile building pilcothink/vllm_spark:0.35.0-ds41-1214-v2.2-kvtier
 ├── patch_spark_ds41.py             # Compatibility patcher (SinkSampler, v2.2 segmented-prefill, UMA, custom store handler)
-├── start_ds41_1m_kvtier.sh         # Portable v2.2 dual-node launcher wrapping ../../run_cluster_dual.sh
+├── start_ds41_1m_kvtier.sh         # Portable v2.2 dual-node No-Ray launcher (supports per-node Cache/Engram paths)
 ├── spark_ds41_kv_slab/             # Out-of-tree vLLM OffloadingSpec package
 │   ├── __init__.py
 │   ├── _slab_io.c                  # Zero-GIL POSIX O_DIRECT slab + XXH64 + cudaHostRegister C extension
@@ -94,15 +94,31 @@ WORKER_NODE_IP="10.100.32.2" \
 ```
 
 Key environment variable overrides in `start_ds41_1m_kvtier.sh`:
-* `MAX_MODEL_LEN` (default `1048576`)
-* `MAX_NUM_SEQS` (default `8`)
-* `KV_CACHE_BYTES` (default `3221225472` = `3.0 GiB`/rank GPU KV pool)
-* `GLOBAL_EXPERT_SLOTS` (default `10650`)
-* `KV_SLAB_GIB` (default `32` GiB/rank; set `KV_SLAB_GIB=0` to disable NVMe offloading cleanly)
-* `KV_SLAB_STORE_MODE` (default `on_evict`; set `on_compute` for eager compute-time writes)
-* `KV_SLAB_MIN_TOKENS` (default `4096`)
-* `KV_SLAB_PROMPT_ONLY` (default `true`)
-* `KV_SLAB_MIN_OBSERVATIONS` (default `1`; set `2` for 2nd-touch ghost admission)
+* **Serving & KV-Tier Parameters**:
+  * `MAX_MODEL_LEN` (default `1048576`)
+  * `MAX_NUM_SEQS` (default `8`)
+  * `KV_CACHE_BYTES` (default `3221225472` = `3.0 GiB`/rank GPU KV pool)
+  * `GLOBAL_EXPERT_SLOTS` (default `10650`)
+  * `KV_SLAB_GIB` (default `32` GiB/rank; set `KV_SLAB_GIB=0` to disable NVMe offloading cleanly)
+  * `KV_SLAB_STORE_MODE` (default `on_evict`; set `on_compute` for eager compute-time writes)
+  * `KV_SLAB_MIN_TOKENS` (default `4096`)
+  * `KV_SLAB_PROMPT_ONLY` (default `true`)
+  * `KV_SLAB_MIN_OBSERVATIONS` (default `1`; set `2` for 2nd-touch ghost admission)
+* **Independent Head / Worker Storage Path Overrides** (in-container paths stay fixed at `/cache/ds41_expert_slots`, `/cache/spark-ds41f/engram-264-v1`, and `/cache/spark-ds41f/jit`, so relocating existing directories preserves warm packed tables and TileLang JIT caches without re-packing or recompiling):
+  * `MODEL_DIR` / `HEAD_MODEL_DIR` / `WORKER_MODEL_DIR` (default `$HOME/models/DeepSeek-V4.1-Flash-1214`)
+  * `CACHE_DIR` / `HEAD_CACHE_DIR` / `WORKER_CACHE_DIR` (default `$HOME/AI/ds41-1214-tp2`, base `/cache` directory)
+  * `EXPERT_CACHE_DIR` / `HEAD_EXPERT_CACHE_DIR` / `WORKER_EXPERT_CACHE_DIR` (default `<NODE>_CACHE_DIR/ds41_expert_slots`, `~131 GB`/rank MoE slot files)
+  * `ENGRAM_DIR` / `HEAD_ENGRAM_DIR` / `WORKER_ENGRAM_DIR` (default `<NODE>_CACHE_DIR/spark-ds41f/engram-264-v1`, `~98 GB`/rank `.packed` Engram tables)
+  * `JIT_CACHE_DIR` / `HEAD_JIT_CACHE_DIR` / `WORKER_JIT_CACHE_DIR` (default `<NODE>_CACHE_DIR/spark-ds41f/jit`, TileLang/CUDA/Triton/vLLM JIT cache)
+  * `KV_SLAB_DIR` / `HEAD_KV_SLAB_DIR` / `WORKER_KV_SLAB_DIR` (default `$HOME/AI/ds41-kv-slab`, `O_DIRECT` KV Slab directory)
+  * `HF_CACHE_DIR` / `HEAD_HF_CACHE_DIR` / `WORKER_HF_CACHE_DIR` (default `$HOME/AI/vllm/hf_cache`)
+
+Example — keeping Head on internal NVMe while relocating Worker's Engram and/or Cache to an external/secondary SSD:
+```bash
+WORKER_ENGRAM_DIR="/home/dhlee/ext_dev/engram-264-v1" \
+WORKER_EXPERT_CACHE_DIR="/home/dhlee/ext_dev/ds41_expert_slots" \
+./start_ds41_1m_kvtier.sh
+```
 
 ---
 
