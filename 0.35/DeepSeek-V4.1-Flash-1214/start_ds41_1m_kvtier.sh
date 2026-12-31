@@ -1,7 +1,7 @@
 #!/bin/bash
 #
 # start_ds41_1m_kvtier.sh
-# Launch DeepSeek-V4.1-Flash-1214 (v2.2, TP=2, DSpark K4 + Copy Drafter, 1M Context, 8 Slots)
+# Launch DeepSeek-V4.1-Flash-1214 (v2.2, TP=2, DSpark K4 + Copy Drafter, 1M Context, 6 Slots)
 # with Write-Endurance O_DIRECT NVMe KV-Cache Slab (`store_mode=on_evict`) on 2x NVIDIA DGX Spark (GB10).
 # Supports independent Head / Worker host paths for Cache, MoE Expert Slots, Engram, JIT, Model, and KV Slab.
 #
@@ -92,16 +92,16 @@ WORKER_JIT_CACHE_DIR=$(normalize_path "${WORKER_JIT_CACHE_DIR:-${JIT_CACHE_DIR:-
 HEAD_KV_SLAB_DIR=$(normalize_path "${HEAD_KV_SLAB_DIR:-$KV_SLAB_DIR}" "$HEAD_HOME")
 WORKER_KV_SLAB_DIR=$(normalize_path "${WORKER_KV_SLAB_DIR:-$KV_SLAB_DIR}" "$WORKER_HOME")
 
-# Production Profile: 1M context + 8 concurrent slots + 3.0 GiB GPU KV Pool + 32 GiB O_DIRECT NVMe Slab
-# Note: GLOBAL_EXPERT_SLOTS=10650 reserves ~4.9 GiB free UMA headroom on Head (APIServer + EngineCore + TP0)
-# so Head incurs zero Linux swap writes under sustained long-context multi-session serving.
+# Production Profile: 1M context + 6 concurrent slots + 1.5 GiB GPU KV Pool + 32 GiB O_DIRECT NVMe Slab
+# Note: KV_CACHE_BYTES=1610612736 (1.5 GiB, ~1.55M tokens) + GLOBAL_EXPERT_SLOTS=10950 + MAX_NUM_SEQS=6
+# reserves ~4.0 GiB free UMA headroom on Head and ~4.9 GiB on Worker with zero Linux swap writes.
 MAX_MODEL_LEN="${MAX_MODEL_LEN:-1048576}"
-MAX_NUM_SEQS="${MAX_NUM_SEQS:-8}"
-KV_CACHE_BYTES="${KV_CACHE_BYTES:-3221225472}"
-GLOBAL_EXPERT_SLOTS="${GLOBAL_EXPERT_SLOTS:-10650}"
-CUDAGRAPH_CAPTURE_SIZES="${CUDAGRAPH_CAPTURE_SIZES:-[1,2,3,4,6,8,12,16,20,24,32,40]}"
-MAX_CUDAGRAPH_CAPTURE_SIZE="${MAX_CUDAGRAPH_CAPTURE_SIZE:-40}"
-LONG_PREFILL_THRESHOLD="${LONG_PREFILL_THRESHOLD:-3840}"
+MAX_NUM_SEQS="${MAX_NUM_SEQS:-6}"
+KV_CACHE_BYTES="${KV_CACHE_BYTES:-1610612736}"
+GLOBAL_EXPERT_SLOTS="${GLOBAL_EXPERT_SLOTS:-10950}"
+CUDAGRAPH_CAPTURE_SIZES="${CUDAGRAPH_CAPTURE_SIZES:-[1,2,3,4,6,8,12,16,20,24,28,30]}"
+MAX_CUDAGRAPH_CAPTURE_SIZE="${MAX_CUDAGRAPH_CAPTURE_SIZE:-30}"
+LONG_PREFILL_THRESHOLD="${LONG_PREFILL_THRESHOLD:-4065}"
 PREFILL_SEGMENTS_ENABLED="${PREFILL_SEGMENTS_ENABLED:-true}"
 
 # NVMe KV-Tier & SSD Write-Endurance parameters (set KV_SLAB_GIB=0 to disable NVMe offloading cleanly)

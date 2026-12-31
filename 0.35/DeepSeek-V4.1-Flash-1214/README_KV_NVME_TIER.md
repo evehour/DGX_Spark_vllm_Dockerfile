@@ -37,14 +37,14 @@ This extension builds a lightweight overlay image (`pilcothink/vllm_spark:0.35.0
 ## Hardware & Host Prerequisites (Both DGX Spark Nodes)
 
 1. **BIOS Graphics / Display Memory Allocation (`512 MB`)**:
-   On **both** DGX Spark (`GB10`) nodes, set the BIOS UMA Graphics / Display carve-out memory allocation to **`512 MB`** before running this `1M`-context / `8`-slot profile so the maximum portion of the `128 GB` LPDDR5x Unified Memory pool remains available to Linux and CUDA.
+   On **both** DGX Spark (`GB10`) nodes, set the BIOS UMA Graphics / Display carve-out memory allocation to **`512 MB`** before running this `1M`-context / `6`-slot profile so the maximum portion of the `128 GB` LPDDR5x Unified Memory pool remains available to Linux and CUDA.
 2. **Host Kernel Memory Settings (`v2.2` Recommended `150 / 5`)**:
    Apply `vm.swappiness=150` and `vm.compaction_proactiveness=5` on **both** nodes (via `../../simple-memory-settings.sh` or `sysctl`):
    ```bash
    sudo sysctl -w vm.swappiness=150 vm.compaction_proactiveness=5
    ```
 3. **Preventing Head Node Swap Under Long-Context Workloads**:
-   On `TP=2`, the Head node runs `APIServer` + `EngineCore` + `Worker_TP0` (`~1.5–1.8 GiB` higher RSS than the Worker node, which runs `Worker_TP1` alone). Setting `GLOBAL_EXPERT_SLOTS=10650` (with a `3.0 GiB` GPU KV pool, `1M` context, `8` slots) or `10850` (with a `1.0–2.0 GiB` GPU KV pool) preserves `~3.5–4.9 GiB` of free `MemAvailable` headroom on Head and keeps Head swap writes near zero.
+   On `TP=2`, the Head node runs `APIServer` + `EngineCore` + `Worker_TP0` (`~1.5–1.8 GiB` higher RSS than the Worker node, which runs `Worker_TP1` alone). Setting `GLOBAL_EXPERT_SLOTS=10950` (with a `1.5 GiB` GPU KV pool, `1M` context, `6` slots) or `10650` (with a `3.0 GiB` GPU KV pool, `1M` context, `8` slots) preserves `~3.5–4.9 GiB` of free `MemAvailable` headroom on Head and keeps Head swap writes near zero.
 
 ---
 
@@ -86,7 +86,7 @@ docker run --rm --gpus all \
   /opt/ds41/test_gate1_kv_slab.py
 ```
 
-### 3. Launch the `1M` Context + `8` Slots + Write-Endurance NVMe Slab Cluster (Run on Head Node)
+### 3. Launch the `1M` Context + `6` Slots + Write-Endurance NVMe Slab Cluster (Run on Head Node)
 ```bash
 MODEL_DIR="$HOME/models/DeepSeek-V4.1-Flash-1214" \
 WORKER_NODE_IP="10.100.32.2" \
@@ -96,9 +96,9 @@ WORKER_NODE_IP="10.100.32.2" \
 Key environment variable overrides in `start_ds41_1m_kvtier.sh`:
 * **Serving & KV-Tier Parameters**:
   * `MAX_MODEL_LEN` (default `1048576`)
-  * `MAX_NUM_SEQS` (default `8`)
-  * `KV_CACHE_BYTES` (default `3221225472` = `3.0 GiB`/rank GPU KV pool)
-  * `GLOBAL_EXPERT_SLOTS` (default `10650`)
+  * `MAX_NUM_SEQS` (default `6`, `LONG_PREFILL_THRESHOLD=4065`, `MAX_CUDAGRAPH_CAPTURE_SIZE=30`)
+  * `KV_CACHE_BYTES` (default `1610612736` = `1.5 GiB`/rank GPU KV pool, `~1.55M` tokens)
+  * `GLOBAL_EXPERT_SLOTS` (default `10950`)
   * `KV_SLAB_GIB` (default `32` GiB/rank; set `KV_SLAB_GIB=0` to disable NVMe offloading cleanly)
   * `KV_SLAB_STORE_MODE` (default `on_evict`; set `on_compute` for eager compute-time writes)
   * `KV_SLAB_MIN_TOKENS` (default `4096`)
